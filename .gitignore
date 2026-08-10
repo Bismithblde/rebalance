@@ -1,0 +1,11 @@
+.env
+.venv/
+.tokens/
+*.pickle
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+positions.csv
+.DS_Store
+Thumbs.db
