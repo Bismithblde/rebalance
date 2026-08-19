@@ -21,6 +21,7 @@ PERCENT = Decimal(100)
 TERMINAL_ORDER_STATES = {"cancelled", "canceled", "failed", "filled", "rejected"}
 SUCCESS_ORDER_STATE = "filled"
 REGULAR_MARKET = "XNAS"
+BUY_PRICE_BUFFER_PERCENT = Decimal(5)
 
 
 class RebalanceError(Exception):
@@ -53,6 +54,20 @@ class Snapshot:
     equity: Decimal
     buying_power: Decimal
     positions: dict[str, Position]
+
+
+@dataclass(frozen=True)
+class OrderBatchResult:
+    states: dict[str, str]
+    pending: frozenset[str]
+
+    @property
+    def failed(self) -> dict[str, str]:
+        return {
+            order_id: state
+            for order_id, state in self.states.items()
+            if order_id not in self.pending and state != SUCCESS_ORDER_STATE
+        }
 
 
 def money(value: Decimal) -> Decimal:
@@ -300,6 +315,35 @@ def print_plan(
         )
 
 
+def print_remaining_underweights(
+    snapshot: Snapshot,
+    targets: dict[str, Decimal],
+    minimum_trade: Decimal,
+    drift_percent: Decimal,
+) -> None:
+    remaining = create_plan(
+        snapshot,
+        targets,
+        minimum_trade,
+        drift_percent,
+        sides={"BUY"},
+    )
+    if not remaining:
+        print(
+            "Buy verification complete. No remaining underweights exceed the "
+            "configured threshold."
+        )
+        return
+    print("\nRemaining underweights after completed buy orders:")
+    print("TICKER       EST. DOLLARS     CURRENT      TARGET")
+    print("----------  -------------  ----------  ----------")
+    for trade in remaining:
+        print(
+            f"{trade.ticker:<10}  ${trade.amount:>11,.2f}  "
+            f"${trade.current_value:>8,.2f}  ${trade.target_value:>8,.2f}"
+        )
+
+
 class RobinhoodBroker:
     rh: Any
 
@@ -476,30 +520,42 @@ class RobinhoodBroker:
             )
         return str(response["id"])
 
-    def wait_for_orders(self, order_ids: list[str], timeout_seconds: int) -> None:
+    def wait_for_orders(
+        self, order_ids: list[str], timeout_seconds: int
+    ) -> OrderBatchResult:
         deadline = time.monotonic() + timeout_seconds
         remaining = set(order_ids)
-        failed: dict[str, str] = {}
+        states = dict.fromkeys(order_ids, "unknown")
         while remaining and time.monotonic() < deadline:
             for order_id in list(remaining):
                 order = self.rh.orders.get_stock_order_info(order_id)
                 state = str(order.get("state", "unknown")).lower()
+                states[order_id] = state
                 if state in TERMINAL_ORDER_STATES:
                     remaining.remove(order_id)
-                    if state != SUCCESS_ORDER_STATE:
-                        failed[order_id] = state
             if remaining:
                 time.sleep(5)
-        if failed:
-            details = ", ".join(
-                f"{order_id}: {state}" for order_id, state in failed.items()
-            )
-            raise RebalanceError(f"One or more sell orders did not fill ({details}).")
-        if remaining:
-            raise RebalanceError(
-                "Sell orders are still open. No buy orders were submitted. Rerun after "
-                "the sells fill."
-            )
+        return OrderBatchResult(states=states, pending=frozenset(remaining))
+
+
+def order_batch_error(result: OrderBatchResult, side: str) -> RebalanceError | None:
+    label = side.lower()
+    problems: list[str] = []
+    if result.failed:
+        details = ", ".join(
+            f"{order_id}: {state}" for order_id, state in result.failed.items()
+        )
+        problems.append(f"did not fill ({details})")
+    if result.pending:
+        order_ids = ", ".join(sorted(result.pending))
+        problems.append(f"are still open after the timeout ({order_ids})")
+    if problems:
+        details = "; others ".join(problems)
+        return RebalanceError(
+            f"One or more {label} orders {details}. Check Robinhood History and do "
+            "not rerun while any orders remain open."
+        )
+    return None
 
 
 def cap_buy_amounts(
@@ -513,7 +569,9 @@ def cap_buy_amounts(
     spendable = max(Decimal(0), snapshot.buying_power - target_cash)
     if requested <= 0 or spendable <= 0:
         return []
-    scale = min(Decimal(1), spendable / requested)
+    price_buffer_multiplier = Decimal(1) + BUY_PRICE_BUFFER_PERCENT / PERCENT
+    safely_orderable = spendable / price_buffer_multiplier
+    scale = min(Decimal(1), safely_orderable / requested)
     result: list[tuple[Trade, Decimal]] = []
     for trade in trades:
         amount = (trade.amount * scale).quantize(CENT, rounding=ROUND_DOWN)
@@ -566,6 +624,7 @@ def execute_rebalance(
     drift_percent: Decimal,
     sell_timeout: int,
     excluded: set[str],
+    buy_timeout: int = 300,
 ) -> None:
     initial_snapshot = apply_exclusions(broker.snapshot(), excluded)
     raw_initial_plan = create_plan(
@@ -591,12 +650,32 @@ def execute_rebalance(
     sell_trades = [trade for trade in raw_initial_plan if trade.side == "SELL"]
     if sell_trades:
         sell_ids: list[str] = []
-        for trade in sell_trades:
-            order_id = broker.submit_sell(trade)
-            sell_ids.append(order_id)
-            print(f"Submitted SELL {trade.ticker}: order {order_id}")
-        print(f"Waiting for {len(sell_ids)} sell order(s) to fill.")
-        broker.wait_for_orders(sell_ids, sell_timeout)
+        sell_submission_error: Exception | None = None
+        try:
+            for trade in sell_trades:
+                order_id = broker.submit_sell(trade)
+                sell_ids.append(order_id)
+                print(f"Accepted SELL {trade.ticker}: order {order_id}")
+        except Exception as exc:  # noqa: BLE001
+            sell_submission_error = exc
+        if sell_ids:
+            print(f"Waiting for {len(sell_ids)} accepted sell order(s) to fill.")
+            sell_result = broker.wait_for_orders(sell_ids, sell_timeout)
+            sell_error = order_batch_error(sell_result, "SELL")
+            if sell_error:
+                raise sell_error
+            print(f"Verified {len(sell_ids)} sell order(s) filled.")
+        if sell_submission_error:
+            if not sell_ids:
+                raise RebalanceError(
+                    "No sell orders were accepted. The first submission was rejected "
+                    "or the API failed."
+                ) from sell_submission_error
+            raise RebalanceError(
+                "Sell submission stopped after an order was rejected or the API "
+                "failed. Previously accepted sells were monitored. Rerun from a "
+                "fresh account snapshot."
+            ) from sell_submission_error
 
     refreshed = apply_exclusions(broker.snapshot(), excluded)
     buy_trades = create_plan(
@@ -617,11 +696,43 @@ def execute_rebalance(
         return
     broker.ensure_regular_market_open()
     buy_ids: list[str] = []
-    for trade, amount in capped_buys:
-        order_id = broker.submit_buy(trade, amount)
-        buy_ids.append(order_id)
-        print(f"Submitted BUY {trade.ticker}: ${amount:,.2f} | order {order_id}")
-    print(f"Submitted {len(buy_ids)} buy order(s).")
+    buy_submission_error: Exception | None = None
+    try:
+        for trade, amount in capped_buys:
+            order_id = broker.submit_buy(trade, amount)
+            buy_ids.append(order_id)
+            print(f"Accepted BUY {trade.ticker}: ${amount:,.2f} | order {order_id}")
+    except Exception as exc:  # noqa: BLE001
+        buy_submission_error = exc
+
+    buy_result: OrderBatchResult | None = None
+    if buy_ids:
+        print(f"Waiting for {len(buy_ids)} accepted buy order(s) to fill.")
+        buy_result = broker.wait_for_orders(buy_ids, buy_timeout)
+        buy_error = order_batch_error(buy_result, "BUY")
+        if not buy_result.pending:
+            final_snapshot = apply_exclusions(broker.snapshot(), excluded)
+            print_remaining_underweights(
+                final_snapshot,
+                targets,
+                minimum_trade,
+                drift_percent,
+            )
+        if buy_error:
+            raise buy_error
+        print(f"Verified {len(buy_ids)} buy order(s) filled.")
+
+    if buy_submission_error:
+        if not buy_ids:
+            raise RebalanceError(
+                "No buy orders were accepted. The first submission was rejected or "
+                "the API failed."
+            ) from buy_submission_error
+        raise RebalanceError(
+            "Buy submission stopped after an order was rejected or the API failed. "
+            "Previously accepted buys were monitored and remaining underweights "
+            "were recalculated."
+        ) from buy_submission_error
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -678,6 +789,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=600,
         help="Seconds to wait for sell fills before stopping (default: 600).",
     )
+    parser.add_argument(
+        "--buy-timeout",
+        type=int,
+        default=300,
+        help="Seconds to wait for buy fills before stopping (default: 300).",
+    )
     return parser
 
 
@@ -690,6 +807,8 @@ def main() -> int:
             raise RebalanceError("--drift-percent cannot be negative.")
         if args.sell_timeout < 1:
             raise RebalanceError("--sell-timeout must be positive.")
+        if args.buy_timeout < 1:
+            raise RebalanceError("--buy-timeout must be positive.")
 
         targets = (
             read_targets(args.targets) if args.targets else read_targets_interactively()
@@ -730,6 +849,7 @@ def main() -> int:
                     args.drift_percent,
                     args.sell_timeout,
                     excluded,
+                    args.buy_timeout,
                 )
             else:
                 snapshot = apply_exclusions(broker.snapshot(), excluded)

@@ -30,7 +30,7 @@ flowchart LR
     S --> L[Submit sells]
     L --> W[Wait for fills]
     W --> R[Refresh account]
-    R --> U[Submit funded buys]
+    R --> U[Submit and verify funded buys]
 ```
 
 ## Safety defaults
@@ -42,7 +42,8 @@ flowchart LR
 - Requires `EXECUTE` plus the account-number suffix before placing orders.
 - Sells first, waits for fills, refreshes the account, then calculates buys.
 - Caps buys to available buying power while preserving target cash.
-- Prints every accepted order ID immediately.
+- Prints every accepted order ID immediately and verifies its final state.
+- Reserves Robinhood's 5% buy-price collar when buying power is tight.
 - Supports repeatable exclusions such as `--exclude VOO`.
 
 Important: a held ticker missing from `targets.csv` is treated as a 0% target and
@@ -120,6 +121,7 @@ Useful controls:
 --minimum-trade 1.00   Ignore smaller dollar trades
 --drift-percent 0.10  Ignore smaller portfolio-percentage drift
 --sell-timeout 600    Stop waiting after this many seconds
+--buy-timeout 300     Stop waiting for buy fills after this many seconds
 --exclude TICKER      Leave a held ticker untouched; repeat as needed
 ```
 
