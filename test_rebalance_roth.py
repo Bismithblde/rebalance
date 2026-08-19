@@ -13,14 +13,18 @@ from typing import cast
 from unittest.mock import Mock, patch
 
 from rebalance_roth import (
+    OrderBatchResult,
     Position,
     RebalanceError,
     RobinhoodBroker,
     Snapshot,
+    Trade,
     apply_exclusions,
     build_parser,
+    cap_buy_amounts,
     create_plan,
     execute_rebalance,
+    order_batch_error,
     read_offline_snapshot,
     read_targets,
 )
@@ -213,7 +217,7 @@ class ExecutionSafetyTests(unittest.TestCase):
             )
 
     @patch("builtins.input", return_value="EXECUTE R123")
-    def test_accepted_sell_id_is_printed_before_later_submission_fails(self, _):
+    def test_accepted_sell_is_monitored_before_later_submission_fails(self, _):
         snapshot = Snapshot(
             equity=Decimal(100),
             buying_power=Decimal(0),
@@ -222,6 +226,11 @@ class ExecutionSafetyTests(unittest.TestCase):
                 "BBB": Position("BBB", Decimal(1), Decimal(50)),
             },
         )
+        wait_for_orders = Mock(
+            return_value=OrderBatchResult(
+                states={"order-a": "filled"}, pending=frozenset()
+            )
+        )
         broker = cast(
             RobinhoodBroker,
             SimpleNamespace(
@@ -229,11 +238,15 @@ class ExecutionSafetyTests(unittest.TestCase):
                 snapshot=Mock(return_value=snapshot),
                 ensure_regular_market_open=Mock(),
                 submit_sell=Mock(side_effect=["order-a", RuntimeError("rejected")]),
+                wait_for_orders=wait_for_orders,
             ),
         )
         output = io.StringIO()
 
-        with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "rejected"):
+        with (
+            redirect_stdout(output),
+            self.assertRaisesRegex(RebalanceError, "Sell submission stopped"),
+        ):
             execute_rebalance(
                 broker,
                 {"CCC": Decimal(100)},
@@ -243,7 +256,206 @@ class ExecutionSafetyTests(unittest.TestCase):
                 excluded=set(),
             )
 
-        self.assertIn("Submitted SELL AAA: order order-a", output.getvalue())
+        self.assertIn("Accepted SELL AAA: order order-a", output.getvalue())
+        self.assertIn("Verified 1 sell order(s) filled", output.getvalue())
+        wait_for_orders.assert_called_once_with(["order-a"], 10)
+
+
+class BuyFundingTests(unittest.TestCase):
+    def make_buy(self, amount=Decimal(100)):
+        return Trade(
+            ticker="AAA",
+            side="BUY",
+            amount=amount,
+            current_value=Decimal(0),
+            target_value=amount,
+        )
+
+    def test_full_buy_is_preserved_when_collar_has_headroom(self):
+        result = cap_buy_amounts(
+            [self.make_buy()],
+            Snapshot(Decimal(110), Decimal(110), {}),
+            cash_percent=Decimal(0),
+            minimum_trade=Decimal(1),
+        )
+
+        self.assertEqual(result[0][1], Decimal("100.00"))
+
+    def test_buy_is_scaled_when_five_percent_collar_needs_headroom(self):
+        result = cap_buy_amounts(
+            [self.make_buy()],
+            Snapshot(Decimal(100), Decimal(100), {}),
+            cash_percent=Decimal(0),
+            minimum_trade=Decimal(1),
+        )
+
+        self.assertEqual(result[0][1], Decimal("95.23"))
+        self.assertLessEqual(result[0][1] * Decimal("1.05"), Decimal(100))
+
+    def test_price_collar_reserve_does_not_consume_target_cash(self):
+        result = cap_buy_amounts(
+            [self.make_buy()],
+            Snapshot(Decimal(100), Decimal(105), {}),
+            cash_percent=Decimal(5),
+            minimum_trade=Decimal(1),
+        )
+
+        self.assertEqual(result[0][1], Decimal("95.23"))
+        worst_case_cash = Decimal(105) - result[0][1] * Decimal("1.05")
+        self.assertGreaterEqual(worst_case_cash, Decimal(5))
+
+
+class OrderMonitoringTests(unittest.TestCase):
+    def make_broker(self, responses):
+        broker = RobinhoodBroker.__new__(RobinhoodBroker)
+        broker.rh = SimpleNamespace(
+            orders=SimpleNamespace(get_stock_order_info=Mock(side_effect=responses))
+        )
+        broker.account_number = "R123"
+        return broker
+
+    @patch("rebalance_roth.time.sleep")
+    @patch("rebalance_roth.time.monotonic", side_effect=[0, 0, 1])
+    def test_wait_tracks_buy_until_filled(self, _, __):
+        broker = self.make_broker([{"state": "queued"}, {"state": "filled"}])
+
+        result = broker.wait_for_orders(["buy-a"], timeout_seconds=10)
+
+        self.assertEqual(result.states, {"buy-a": "filled"})
+        self.assertEqual(result.pending, frozenset())
+        self.assertIsNone(order_batch_error(result, "BUY"))
+
+    @patch("rebalance_roth.time.sleep")
+    @patch("rebalance_roth.time.monotonic", side_effect=[0, 0, 11])
+    def test_wait_reports_timed_out_buy_as_open(self, _, __):
+        broker = self.make_broker([{"state": "queued"}])
+
+        result = broker.wait_for_orders(["buy-a"], timeout_seconds=10)
+        error = order_batch_error(result, "BUY")
+
+        self.assertEqual(result.pending, frozenset({"buy-a"}))
+        self.assertIsNotNone(error)
+        self.assertIn("still open", str(error))
+
+    @patch("rebalance_roth.time.monotonic", side_effect=[0, 0])
+    def test_wait_reports_rejected_buy(self, _):
+        broker = self.make_broker([{"state": "rejected"}])
+
+        result = broker.wait_for_orders(["buy-a"], timeout_seconds=10)
+        error = order_batch_error(result, "BUY")
+
+        self.assertEqual(result.failed, {"buy-a": "rejected"})
+        self.assertIsNotNone(error)
+        self.assertIn("did not fill", str(error))
+
+    @patch("rebalance_roth.time.monotonic", side_effect=[0, 0])
+    def test_wait_reports_canceled_buy(self, _):
+        broker = self.make_broker([{"state": "canceled"}])
+
+        result = broker.wait_for_orders(["buy-a"], timeout_seconds=10)
+        error = order_batch_error(result, "BUY")
+
+        self.assertEqual(result.failed, {"buy-a": "canceled"})
+        self.assertIsNotNone(error)
+        self.assertIn("did not fill", str(error))
+
+    def test_batch_error_reports_both_failed_and_open_orders(self):
+        result = OrderBatchResult(
+            states={"buy-a": "rejected", "buy-b": "queued"},
+            pending=frozenset({"buy-b"}),
+        )
+
+        error = order_batch_error(result, "BUY")
+
+        self.assertIsNotNone(error)
+        self.assertIn("buy-a: rejected", str(error))
+        self.assertIn("buy-b", str(error))
+        self.assertIn("still open", str(error))
+
+    @patch("builtins.input", return_value="EXECUTE R123")
+    def test_execute_waits_for_buy_fill_and_rechecks_underweights(self, _):
+        before = Snapshot(equity=Decimal(100), buying_power=Decimal(110), positions={})
+        after = Snapshot(
+            equity=Decimal(100),
+            buying_power=Decimal(10),
+            positions={"AAA": Position("AAA", Decimal(1), Decimal(100))},
+        )
+        wait_for_orders = Mock(
+            return_value=OrderBatchResult(
+                states={"buy-a": "filled"}, pending=frozenset()
+            )
+        )
+        broker = cast(
+            RobinhoodBroker,
+            SimpleNamespace(
+                account_number="R123",
+                snapshot=Mock(side_effect=[before, before, after]),
+                ensure_regular_market_open=Mock(),
+                submit_buy=Mock(return_value="buy-a"),
+                wait_for_orders=wait_for_orders,
+            ),
+        )
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            execute_rebalance(
+                broker,
+                {"AAA": Decimal(100)},
+                minimum_trade=Decimal(1),
+                drift_percent=Decimal(0),
+                sell_timeout=10,
+                excluded=set(),
+                buy_timeout=20,
+            )
+
+        self.assertIn("Accepted BUY AAA", output.getvalue())
+        self.assertIn("Waiting for 1 accepted buy", output.getvalue())
+        self.assertIn("No remaining underweights", output.getvalue())
+        self.assertIn("Verified 1 buy order(s) filled", output.getvalue())
+        wait_for_orders.assert_called_once_with(["buy-a"], 20)
+
+    @patch("builtins.input", return_value="EXECUTE R123")
+    def test_partial_buy_submission_monitors_accepted_order_and_reports_gap(self, _):
+        before = Snapshot(equity=Decimal(100), buying_power=Decimal(110), positions={})
+        after = Snapshot(
+            equity=Decimal(100),
+            buying_power=Decimal(60),
+            positions={"AAA": Position("AAA", Decimal(1), Decimal(50))},
+        )
+        wait_for_orders = Mock(
+            return_value=OrderBatchResult(
+                states={"buy-a": "filled"}, pending=frozenset()
+            )
+        )
+        broker = cast(
+            RobinhoodBroker,
+            SimpleNamespace(
+                account_number="R123",
+                snapshot=Mock(side_effect=[before, before, after]),
+                ensure_regular_market_open=Mock(),
+                submit_buy=Mock(side_effect=["buy-a", RuntimeError("rejected")]),
+                wait_for_orders=wait_for_orders,
+            ),
+        )
+        output = io.StringIO()
+
+        with (
+            redirect_stdout(output),
+            self.assertRaisesRegex(RebalanceError, "Buy submission stopped"),
+        ):
+            execute_rebalance(
+                broker,
+                {"AAA": Decimal(50), "BBB": Decimal(50)},
+                minimum_trade=Decimal(1),
+                drift_percent=Decimal(0),
+                sell_timeout=10,
+                excluded=set(),
+                buy_timeout=20,
+            )
+
+        self.assertIn("Accepted BUY AAA", output.getvalue())
+        self.assertIn("BBB", output.getvalue())
+        wait_for_orders.assert_called_once_with(["buy-a"], 20)
 
 
 class OfflineCliEndToEndTests(unittest.TestCase):
